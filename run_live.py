@@ -27,7 +27,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from pathlib import Path
 from typing import Any, Callable
@@ -41,12 +41,19 @@ COINS = ('BTC', 'ETH', 'SOL')
 SYMBOLS = tuple(f'{c}-PERP.HYPERLIQUID' for c in COINS)
 RACE_FROM, RACE_TO = '2026-12-26T23:48:00Z', '2027-01-02T23:48:00Z'
 ZERO, ONE = Decimal('0'), Decimal('1')
-ORDER_CAP, LEVERAGE_CAP = Decimal('.245'), Decimal('.85')
-MAX_TRADE_RISK = Decimal('.005')
+ORDER_CAP, LEVERAGE_CAP = Decimal('.23'), Decimal('.85')
+MIN_ALLOCATION, MAX_ALLOCATION = Decimal('.18'), ORDER_CAP
+MAX_TRADE_RISK, DAILY_LOSS_LIMIT = Decimal('.004'), Decimal('.0075')
+DAILY_RISK_BUFFER, STOP_GAP_RESERVE = Decimal('.00025'), Decimal('.001')
+ENTRY_EXECUTION_RESERVE, EXIT_EXECUTION_RESERVE = Decimal('.00010'), Decimal('.00015')
+COOLDOWN_SECONDS, PRIOR_OBSERVATIONS = 360, 24
+NET_MARGIN = Decimal('.00010')
+BREAKEVEN_R, TRAILING_R = Decimal('.55'), ONE
+BREAKEVEN_BUFFER, PROFIT_TRAIL_ATR = Decimal('.0012'), Decimal('.65')
 TAKER_FEE, SLIPPAGE = Decimal('.00045'), Decimal('.00030')
 OPEN = frozenset(('accepted', 'partially_filled'))
 FINAL = frozenset(('filled', 'cancelled', 'canceled', 'rejected', 'expired'))
-TAG = re.compile(r'^mf1.([0-9a-f]{8}).([1-9][0-9]*)$')
+TAG = re.compile(r'^mf1\.([0-9a-f]{8})\.([1-9][0-9]*)$')
 ORDER_FIELDS = ('client_order_id', 'symbol', 'asset_class', 'side', 'qty', 'type',
                 'time_in_force', 'position_effect', 'stop_price', 'limit_price')
 
@@ -513,31 +520,53 @@ def apply_anchor(data: dict, day: str, equity: Decimal, source: str) -> bool:
     return revised
 
 
+@dataclass(frozen=True)
+class DailyTier:
+    peak: Decimal
+    floor: Decimal
+    giveback: Decimal
+    scale: Decimal
+    trail_atr: Decimal
+
+
+# One source of truth for sizing, floors, giveback and protective trailing.
+DAILY_TIERS = (
+    DailyTier(dec('.0003'), dec('.0001'), dec('.00015'), dec('.65'), dec('1.10')),
+    DailyTier(dec('.0010'), dec('.0005'), dec('.00040'), dec('.45'), dec('.85')),
+    DailyTier(dec('.0025'), dec('.0015'), dec('.00080'), dec('.30'), dec('.65')),
+    DailyTier(dec('.0075'), dec('.0055'), dec('.00150'), dec('.15'), dec('.50')),
+)
+DAILY_POLICY_VERSION = 3
+
+
 def update_day(data: dict, net: Decimal, day: str) -> dict:
     daily = data['daily'].get(day, {})
     if dec(daily.get('open_equity', '0')) <= 0:
         return {'return': None, 'tier': 0, 'scale': ONE, 'floor': None,
-                'halt': 'waiting for authoritative UTC opening equity'}
+                'trail_atr': dec('1.5'), 'halt': 'waiting for authoritative UTC opening equity'}
+    if daily.get('policy_version') != DAILY_POLICY_VERSION:
+        # Do not reinterpret old tier ordinals. Preserve earned monetary floors
+        # and valid halts for this authoritative opening-equity anchor.
+        daily.update(tier=0, policy_version=DAILY_POLICY_VERSION)
     anchor = dec(daily['open_equity'])
     peak = max(net, dec(daily.get('peak_net', net)))
     daily['peak_net'] = ds(peak)
     change, peak_return = net / anchor - ONE, peak / anchor - ONE
-    tier = max(int(daily.get('tier', 0)), sum(peak_return >= dec(x) for x in ('.0025', '.0075', '.015')))
+    tier = max(int(daily.get('tier', 0)), sum(peak_return >= t.peak for t in DAILY_TIERS))
     daily['tier'] = tier
-    scale, floor = (ONE, None)
+    scale, floor, trail = ONE, None, dec('1.5')
     if tier:
-        scale = (dec('.65'), dec('.45'), dec('.30'))[tier - 1]
-        base = (dec('.0005'), dec('.0035'), dec('.0100'))[tier - 1]
-        giveback = (dec('.0015'), dec('.0030'), dec('.0035'))[tier - 1]
-        floor = max(dec(daily.get('floor_equity', '0')), anchor * (ONE + base), peak - anchor * giveback)
+        rule = DAILY_TIERS[tier - 1]
+        scale, trail = rule.scale, rule.trail_atr
+        floor = max(dec(daily.get('floor_equity', '0')), anchor * (ONE + rule.floor), peak - anchor * rule.giveback)
         daily['floor_equity'] = ds(floor)
-    halt = 'daily net loss reached 0.75%' if change <= dec('-.0075') else ''
+    halt = 'daily net loss reached 0.75%' if change <= -DAILY_LOSS_LIMIT else ''
     if floor is not None and net <= floor:
         halt = 'daily net profit floor reached; flatten and protect this UTC split'
     if halt:
         daily['halt'] = halt
     halt = daily.get('halt', '')  # valid only for this version of the day's anchor
-    return {'return': change, 'tier': tier, 'scale': scale, 'floor': floor, 'halt': halt}
+    return {'return': change, 'tier': tier, 'scale': scale, 'floor': floor, 'trail_atr': trail, 'halt': halt}
 
 
 def utc_day(now: float) -> str:
@@ -601,61 +630,194 @@ def trend_series(rows: list[dict]) -> list[tuple[Decimal, Decimal, Decimal]]:
     return result
 
 
-def calibrated_edge(candles: dict, direction: int, cost: Decimal) -> tuple[Decimal, Decimal, int]:
-    """Fixed-rule, nonoverlapping walk-forward outcomes; no fitted thresholds.
+@dataclass(frozen=True)
+class History:
+    count: int
+    mean_gross: Decimal
+    deviation: Decimal
 
-    Indicators use only bars closed by the historical entry. Same-bar stop and
-    target ambiguity is resolved at the adverse price. Book filters earn no
-    unmeasured alpha credit. This is an estimate, not proof of future expectancy.
-    """
-    rows = candles['5m']
-    series = {k: trend_series(v) for k, v in candles.items()}
-    closes_at = {k: [int(x['t']) + MarketData.INTERVALS[k] * 1000 for x in v]
-                 for k, v in candles.items()}
-    outcomes, i = [], 100
-    while i + 12 < len(rows):
-        at = closes_at['5m'][i]
-        indices = {k: bisect.bisect_right(ts, at) - 1 for k, ts in closes_at.items()}
-        if min(indices.values()) < 30:
-            i += 1
+    def lower_net(self, cost):
+        reserve = dec('.75') * self.deviation / dec(math.sqrt(self.count)) if self.count >= 2 else ZERO
+        return self.mean_gross - cost - reserve
+
+
+def pullback_reclaim(candles, series, indices, direction, live_price=None):
+    """The same closed-bar pullback/reclaim rule selects live and replay trades."""
+    if direction not in (-1, 1) or min(indices.values()) < 30:
+        return False
+    i, rows, values = indices['5m'], candles['5m'], series['5m']
+    m5, atr, fast = values[i]
+    m15, m60 = series['15m'][indices['15m']][0], series['1h'][indices['1h']][0]
+    if (atr <= 0 or min(direction*m15, direction*m60) < dec('.8') or
+            not dec('-.35') <= direction*m5 <= dec('.80')):
+        return False
+    row, previous = rows[i], rows[i-1]
+    close, prior = dec(row['c']), dec(previous['c'])
+    extension, impulse = direction*(close-fast)/atr, direction*(close-prior)/atr
+    if not (ZERO <= extension <= dec('.75') and ZERO < impulse <= dec('.60') and
+            direction*(close-dec(row['o'])) > 0):
+        return False
+    if live_price is not None and not dec('-.10') <= direction*(live_price-fast)/atr <= dec('.80'):
+        return False
+    for j in range(max(1, i-4), i):
+        bar, bar_atr, average = rows[j], values[j][1], values[j][2]
+        if bar_atr <= 0:
             continue
-        trends = [series[k][indices[k]][0] for k in ('5m', '15m', '1h')]
-        if not direction or any(sign(x) != direction or abs(x) < dec('.10') for x in trends):
+        adverse = dec(bar['l' if direction > 0 else 'h'])
+        previous_extreme = (max(dec(x['h']) for x in rows[max(0,j-5):j]) if direction > 0
+                            else min(dec(x['l']) for x in rows[max(0,j-5):j]))
+        touched = direction*(adverse-average) <= dec('.20')*bar_atr
+        retraced = direction*(previous_extreme-adverse) >= dec('.20')*bar_atr
+        opposing = direction*(dec(bar['c'])-dec(bar['o'])) < 0
+        if touched and retraced and opposing:
+            return True
+    return False
+
+
+def directional_history(candles, direction):
+    """Disjoint closed-bar replay; stops win ambiguity and gaps are charged.
+
+    A stop update takes effect only on the following bar. OHLCV cannot validate
+    book, daily-lock or latency alpha; none is credited to the observed mean.
+    """
+    if direction not in (-1, 1):
+        raise ValueError('history requires a signed direction')
+    rows = candles['5m']
+    series = {k: trend_series(v) for k,v in candles.items()}
+    closes = {k: [int(x['t'])+MarketData.INTERVALS[k]*1000 for x in v] for k,v in candles.items()}
+    outcomes, i = [], 100
+    while i+12 < len(rows):
+        at = closes['5m'][i]
+        indices = {k: bisect.bisect_right(ts,at)-1 for k,ts in closes.items()}
+        if not pullback_reclaim(candles,series,indices,direction):
             i += 1
             continue
         entry, atr = dec(rows[i]['c']), series['5m'][i][1]
-        distance = max(atr * dec('1.5'), entry * dec('.0025'))
-        stop, target = entry - direction * distance, entry + direction * distance * dec('1.8')
-        exit_price = dec(rows[i + 12]['c'])
-        for row in rows[i + 1:i + 13]:
-            adverse = dec(row['l'] if direction > 0 else row['h'])
-            favorable = dec(row['h'] if direction > 0 else row['l'])
-            if direction * (adverse - stop) <= 0:
-                # Include a gap beyond the planned stop.
-                opening = dec(row['o'])
-                exit_price = min(stop, opening) if direction > 0 else max(stop, opening)
+        risk = max(atr*dec('1.5'),entry*dec('.0025'))
+        stop, target, best = entry-direction*risk,entry+direction*risk*dec('1.8'),entry
+        exit_price = dec(rows[i+12]['c'])
+        for bar in rows[i+1:i+13]:
+            adverse = dec(bar['l' if direction > 0 else 'h'])
+            favorable = dec(bar['h' if direction > 0 else 'l'])
+            if direction*(adverse-stop) <= 0:
+                opening = dec(bar['o'])
+                exit_price = min(stop,opening) if direction > 0 else max(stop,opening)
                 break
-            if direction * (favorable - target) >= 0:
+            if direction*(favorable-target) >= 0:
                 exit_price = target
                 break
-        outcomes.append(float(dec(direction) * (exit_price / entry - ONE)))
+            mark = dec(bar['c'])
+            best = max(best,mark) if direction > 0 else min(best,mark)
+            net_r = (direction*(mark-entry)-TAKER_FEE*(entry+mark))/risk
+            candidates = [stop]
+            if net_r >= BREAKEVEN_R:
+                candidates.append(entry*(ONE+direction*(TAKER_FEE+BREAKEVEN_BUFFER))/(ONE-direction*TAKER_FEE))
+            if net_r >= TRAILING_R:
+                candidates.append(best-direction*PROFIT_TRAIL_ATR*atr)
+            stop = max(candidates) if direction > 0 else min(candidates)
+        outcomes.append(float(dec(direction)*(exit_price/entry-ONE)))
         i += 12
-    if len(outcomes) < 8:
-        return -cost, ZERO, len(outcomes)
-    mean, deviation = statistics.mean(outcomes), statistics.stdev(outcomes)
-    lower = dec(mean - .75 * deviation / math.sqrt(len(outcomes))) - cost
-    return lower, dec(deviation), len(outcomes)
+    return History(len(outcomes),dec(statistics.mean(outcomes)) if outcomes else ZERO,
+                   dec(statistics.stdev(outcomes)) if len(outcomes)>1 else ZERO)
+
+
+def shrink_edge(history, trends, direction, atr_fraction, imbalance, cost):
+    """Unclipped observations plus an explicitly heuristic cold-start prior."""
+    strengths = [max(ZERO,min(dec('2'),direction*x)) for x in trends]
+    strength = sum((w*x for w,x in zip((dec('.20'),dec('.45'),dec('.35')),strengths)),ZERO)
+    prior = atr_fraction*min(dec('1.20'),dec('.80')*strength)
+    prior += dec(direction)*dec(imbalance)*min(dec('.00015'),atr_fraction*dec('.05'))
+    n, p = dec(history.count),dec(PRIOR_OBSERVATIONS)
+    weight, prior_sigma = n/(n+p),max(atr_fraction,dec('.0020'))
+    historical_sigma = history.deviation if history.count>=2 else prior_sigma
+    variance = (weight*historical_sigma**2+(ONE-weight)*prior_sigma**2+
+                weight*(ONE-weight)*(history.mean_gross-prior)**2)
+    sigma = variance.sqrt()
+    mean = weight*history.mean_gross+(ONE-weight)*prior
+    uncertainty = dec('.75')*sigma/(n+p).sqrt()
+    return mean-cost-uncertainty,sigma,{
+        'empirical_net_mean':history.mean_gross-cost,'empirical_net_lower':history.lower_net(cost),
+        'directional_prior_net':prior-cost,'empirical_weight':weight,
+        'prior_pseudo_observations':PRIOR_OBSERVATIONS,'uncertainty_reserve':uncertainty,
+        'historical_penalty_capped':False,'edge_source':'unclipped shrinkage heuristic'}
+
+
+def vwap(levels, qty, buy, limit=None):
+    if qty <= 0:
+        raise SafetyError('positive size needed for executable depth')
+    left, value, previous = qty,ZERO,None
+    for level in levels:
+        price, size = dec(level['px']),dec(level['sz'])
+        if price<=0 or size<0 or (previous is not None and (price<previous if buy else price>previous)):
+            raise SafetyError('invalid or unsorted execution depth')
+        previous = price
+        if size and left and limit is not None and (price > limit if buy else price < limit):
+            raise Deferred('actual quantity exceeds executable depth inside its limit')
+        amount = min(left,size)
+        value += amount*price
+        left -= amount
+        if left == 0:
+            return value/qty
+    raise SafetyError('insufficient quoted depth for actual quantity')
+
+
+@dataclass(frozen=True)
+class ExecutionCost:
+    qty: Decimal
+    entry_fee: Decimal
+    exit_fee: Decimal
+    spread: Decimal
+    entry_depth: Decimal
+    exit_depth: Decimal
+    funding: Decimal
+    entry_reserve: Decimal = ENTRY_EXECUTION_RESERVE
+    exit_reserve: Decimal = EXIT_EXECUTION_RESERVE
+
+    @property
+    def total(self):
+        return sum((self.entry_fee,self.exit_fee,self.spread,self.entry_depth,self.exit_depth,
+                    self.funding,self.entry_reserve,self.exit_reserve),ZERO)
+
+
+def quantity_cost(book, market, qty, direction, fee, limit=None, multiplier=ONE):
+    if direction not in (-1,1) or fee < TAKER_FEE or multiplier <= 0:
+        raise SafetyError('invalid cost direction/fee')
+    if abs(int(book['time'])/1000-market.book_time)>.001:
+        raise SafetyError('cost model book does not match signal')
+    bids, asks = book['levels']
+    base_qty = qty * multiplier
+    buy, sell = vwap(asks,base_qty,True),vwap(bids,base_qty,False)
+    entry_px, exit_px = (buy,sell) if direction>0 else (sell,buy)
+    if limit is not None:
+        # Every consumed level must fit; an average inside the limit is insufficient.
+        vwap(asks if direction > 0 else bids,base_qty,direction > 0,limit)
+    entry_touch, exit_touch = (market.ask,market.bid) if direction>0 else (market.bid,market.ask)
+    return ExecutionCost(qty,fee*entry_px/market.mid,fee*exit_px/market.mid,market.spread,
+        max(ZERO,direction*(entry_px-entry_touch)/market.mid),
+        max(ZERO,direction*(exit_touch-exit_px)/market.mid),max(ZERO,dec(direction)*market.funding*2))
 
 
 class MarketData:
-    INTERVALS = {'5m': 300, '15m': 900, '1h': 3600}
-    COUNTS = {'5m': 1440, '15m': 600, '1h': 180}
+    INTERVALS = {'5m':300,'15m':900,'1h':3600}
+    COUNTS = {'5m':1440,'15m':600,'1h':180}
 
     def __init__(self, http=None):
-        self.http, self.cache = http or Http(), {}
+        self.http,self.cache = http or Http(),{}
+        self.books,self.histories,self.diagnostics = {},{},{}
+        self.bootstrapped = set()
+        self.execution_equity,self.execution_fees,self.execution_multipliers = None,{},{}
 
-    def info(self, body, deadline):
-        return self.http.request('POST', INFO, body, deadline=deadline)
+    def configure_execution(self,equity,fees,multipliers):
+        if equity<=0 or any(v<TAKER_FEE for v in fees.values()) or any(v<=0 for v in multipliers.values()):
+            raise SafetyError('invalid execution context')
+        self.execution_equity,self.execution_fees = equity,dict(fees)
+        self.execution_multipliers = dict(multipliers)
+
+    def info(self,body,deadline):
+        result = self.http.request('POST',INFO,body,deadline=deadline)
+        if body['type']=='l2Book':
+            self.books[body['coin']] = result
+        return result
 
     def candles(self, coin, interval, now, deadline):
         key, duration = (coin, interval), self.INTERVALS[interval]
@@ -680,65 +842,107 @@ class MarketData:
             raise SafetyError('stale historical candles')
         return rows
 
-    def snapshot(self, coin: str, deadline: float) -> Market:
+    def history(self,coin,candles):
+        key = tuple((k,len(v),int(v[-1]['t'])) for k,v in candles.items())
+        if coin not in self.histories or self.histories[coin][0]!=key:
+            self.histories[coin] = (key,{d:directional_history(candles,d) for d in (-1,1)})
+        return self.histories[coin][1]
+
+    def bootstrap_symbol(self,coin,deadline):
+        if coin not in COINS:
+            raise SafetyError('unapproved history symbol')
         now = time.time()
-        candles = {k: self.candles(coin, k, now, deadline) for k in self.INTERVALS}
-        if 'contexts' not in self.cache or now - self.cache['contexts'][0] > 25:
-            raw = self.info({'type': 'metaAndAssetCtxs'}, deadline)
-            self.cache['contexts'] = (time.time(), {x['name']: raw[1][i] for i, x in enumerate(raw[0]['universe'])})
+        candles = {k:self.candles(coin,k,now,deadline) for k in self.INTERVALS}
+        histories = self.history(coin,candles)
+        self.bootstrapped.add(coin)
+        log('HISTORY_READY',symbol=f'{coin}-PERP.HYPERLIQUID',bars={k:len(v) for k,v in candles.items()},
+            samples_long=histories[1].count,samples_short=histories[-1].count)
+
+    def assess(self,market,qty,fee,limit=None):
+        coin = market.symbol.split('-')[0]
+        candles = {k:self.cache[(coin,k)][1] for k in self.INTERVALS}
+        histories = self.history(coin,candles)
+        series = {k:trend_series(v) for k,v in candles.items()}
+        indices = {k:len(v)-1 for k,v in candles.items()}
+        trends = [series[k][-1][0] for k in ('5m','15m','1h')]
+        direction = sign(trends[1]) if sign(trends[1])==sign(trends[2]) else 0
+        estimate_direction = direction or market.raw_trend_direction or sign(trends[0]) or 1
+        history = histories[estimate_direction]
+        costs = quantity_cost(self.books[coin],market,qty,estimate_direction,fee,limit,
+                              self.execution_multipliers.get(market.symbol,ONE))
+        edge,sigma,diagnostic = shrink_edge(history,trends,estimate_direction,
+            market.atr/market.mid,market.imbalance,costs.total)
+        allowed,reason = True,'closed-bar trend pullback/reclaim; positive estimated net edge'
+        if not pullback_reclaim(candles,series,indices,direction,market.mid):
+            allowed,reason = False,'wait for validated five-minute pullback and reclaim'
+        elif market.spread>dec('.0006') or not dec('.0006')<=market.atr/market.mid<=dec('.012'):
+            allowed,reason = False,'spread or ATR exceeds execution bounds'
+        elif history.count and history.mean_gross-costs.total<=ZERO:
+            allowed,reason = False,'negative empirical net mean veto; live prior cannot override losses'
+        elif history.count>=60 and history.lower_net(costs.total)<=NET_MARGIN:
+            allowed,reason = False,'mature empirical lower bound veto; no regime exemption'
+        elif edge<=NET_MARGIN:
+            allowed,reason = False,'unclipped net edge lacks friction/uncertainty margin'
+        elif direction*market.imbalance<-.60:
+            allowed,reason = False,'orderbook opposes entry'
+        self.diagnostics[market.symbol] = dict(diagnostic,history_bars={k:len(v) for k,v in candles.items()},
+            samples_long=histories[1].count,samples_short=histories[-1].count,
+            trend_strengths=dict(zip(('5m','15m','1h'),trends)),entry_style='validated pullback/reclaim',
+            cost_qty=qty,cost_components=costs.__dict__)
+        return replace(market,entry_direction=direction,entry_allowed=allowed,edge=edge,volatility=sigma,
+            samples=history.count,cost=costs.total,reason=reason,
+            score=float(edge-dec('5')*MAX_ALLOCATION*sigma**2))
+
+    def snapshot(self,coin,deadline):
+        if coin not in COINS:
+            raise SafetyError('unapproved signal symbol')
+        now = time.time()
+        candles = {k:self.candles(coin,k,now,deadline) for k in self.INTERVALS}
+        if 'contexts' not in self.cache or now-self.cache['contexts'][0]>25:
+            raw = self.info({'type':'metaAndAssetCtxs'},deadline)
+            self.cache['contexts'] = (time.time(),{x['name']:raw[1][i] for i,x in enumerate(raw[0]['universe'])})
         ctx = self.cache['contexts'][1][coin]
-        book = self.info({'type': 'l2Book', 'coin': coin}, deadline)
-        observed, book_time = time.time(), int(book['time']) / 1000
-        if not -5 <= observed - book_time <= 10:
-            raise SafetyError('stale book')
-        bids, asks = book['levels']
-        bid, ask = dec(bids[0]['px']), dec(asks[0]['px'])
-        mid, spread = (bid + ask) / 2, (ask - bid) / ((bid + ask) / 2)
-        if bid <= 0 or ask <= bid or abs(dec(ctx['markPx']) / mid - ONE) > dec('.004'):
-            raise SafetyError('inconsistent mark/book')
-        bid_depth = sum((dec(x['sz']) for x in bids if dec(x['px']) >= mid * dec('.999')), ZERO)
-        ask_depth = sum((dec(x['sz']) for x in asks if dec(x['px']) <= mid * dec('1.001')), ZERO)
-        if min(bid_depth, ask_depth) <= 0:
+        book = self.info({'type':'l2Book','coin':coin},deadline)
+        observed,book_time = time.time(),int(book['time'])/1000
+        if not -5<=observed-book_time<=10:
+            raise SafetyError('stale orderbook')
+        bids,asks = book['levels']
+        bid,ask = dec(bids[0]['px']),dec(asks[0]['px'])
+        mid = (bid+ask)/2
+        if bid<=0 or ask<=bid or abs(dec(ctx['markPx'])/mid-ONE)>dec('.004'):
+            raise SafetyError('inconsistent mark/orderbook')
+        bid_depth = sum((dec(x['sz']) for x in bids if dec(x['px'])>=mid*dec('.999')),ZERO)
+        ask_depth = sum((dec(x['sz']) for x in asks if dec(x['px'])<=mid*dec('1.001')),ZERO)
+        if min(bid_depth,ask_depth)<=0:
             raise SafetyError('no executable depth')
-        imbalance = float((bid_depth - ask_depth) / (bid_depth + ask_depth))
-        m5, atr, fast = trend_series(candles['5m'])[-1]
-        m15 = trend_series(candles['15m'])[-1][0]
-        m60 = trend_series(candles['1h'])[-1][0]
-        raw_direction = sign(m15 * dec('.6') + m60 * dec('.4'))
-        direction = sign(m15) if sign(m5) == sign(m15) == sign(m60) else 0
-        funding = dec(ctx['funding'])
-        # Charge two funding boundaries for a possible 60m hold plus delayed exit.
-        cost = 2 * TAKER_FEE + spread + 2 * SLIPPAGE + max(ZERO, dec(direction) * funding * 2)
-        edge_key = (coin, 'edge', int(now // 300), direction, ds(cost.quantize(dec('.00001'))))
-        if edge_key not in self.cache:
-            self.cache[edge_key] = calibrated_edge(candles, direction, cost)
-        edge, deviation, samples = self.cache[edge_key]
-        score = float(edge - dec(5) * dec('.23') * deviation ** 2)
-        allowed, reason = True, 'positive estimated net expectancy; aligned momentum'
-        if not direction or min(abs(m5), abs(m15), abs(m60)) < dec('.10'):
-            allowed, reason = False, 'timeframes disagree or trend is weak'
-        elif spread > dec('.0006') or not dec('.0006') <= atr / mid <= dec('.012'):
-            allowed, reason = False, 'spread or ATR exceeds execution bounds'
-        elif samples < 8 or edge <= dec('.00010'):
-            allowed, reason = False, 'walk-forward net edge lacks sufficient observations/margin'
-        elif direction * imbalance < -.60 or abs(mid - fast) > 3 * atr:
-            allowed, reason = False, 'book opposes entry or price is extended'
-        return Market(f'{coin}-PERP.HYPERLIQUID', bid, ask, atr, raw_direction, direction, allowed,
-                      score, funding, imbalance, spread, edge, deviation, samples, cost,
-                      min(bid_depth, ask_depth), observed, book_time, reason)
+        series = {k:trend_series(v)[-1] for k,v in candles.items()}
+        raw_direction = sign(series['15m'][0]*dec('.6')+series['1h'][0]*dec('.4'))
+        symbol = f'{coin}-PERP.HYPERLIQUID'
+        market = Market(symbol,bid,ask,series['5m'][1],raw_direction,0,False,0.0,
+            dec(ctx['funding']),float((bid_depth-ask_depth)/(bid_depth+ask_depth)),(ask-bid)/mid,
+            ZERO,ZERO,0,ZERO,min(bid_depth,ask_depth),observed,book_time,'pending assessment')
+        # Ranking uses a provisional quantity; the actual rounded proposal is
+        # repriced before reservation and again at the opening HTTP boundary.
+        equity = self.execution_equity or dec('100000')
+        multiplier = self.execution_multipliers.get(symbol,ONE)
+        qty = min(equity*MAX_ALLOCATION/(mid*multiplier),market.depth_qty*dec('.05')/multiplier)
+        return self.assess(market,qty,self.execution_fees.get(symbol,TAKER_FEE))
 
 
-def entry_qty(meta, equity, gross, price, distance, depth, fraction, scale=ONE, risk_budget=None):
-    multiplier, step = dec(meta['multiplier']), dec(meta['qty_increment'])
-    fraction = min(dec('.23'), max(dec('.18'), fraction)) * scale
-    risk_budget = min(equity * MAX_TRADE_RISK * scale,
-                      equity * MAX_TRADE_RISK if risk_budget is None else max(ZERO, risk_budget))
-    # Stop distance plus both fees, spread/slippage/gap reserve in the loss budget.
-    unit_loss = (distance + price * (2 * TAKER_FEE + 2 * SLIPPAGE + dec('.001'))) * multiplier
-    qty = min(equity * fraction / (price * multiplier), risk_budget / unit_loss,
-              max(ZERO, equity * LEVERAGE_CAP - gross) / (price * multiplier),
-              depth * dec('.05'), equity * ORDER_CAP / (price * multiplier))
-    return floor_step(max(ZERO, qty), step)
+def entry_qty(meta,equity,gross,price,distance,depth,fraction,scale=ONE,risk_budget=None,cost=None):
+    multiplier,step = dec(meta['multiplier']),dec(meta['qty_increment'])
+    if not ZERO<scale<=ONE or min(equity,price,distance,multiplier,step)<=0:
+        raise SafetyError('invalid sizing context')
+    fraction = min(MAX_ALLOCATION,max(MIN_ALLOCATION,fraction))*scale
+    budget = equity*MAX_TRADE_RISK*scale
+    if risk_budget is not None:
+        budget = min(budget,max(ZERO,risk_budget))
+    friction = cost if cost is not None else 2*TAKER_FEE+2*SLIPPAGE
+    unit_loss = (distance+price*(friction+STOP_GAP_RESERVE))*multiplier
+    qty = min(equity*fraction/(price*multiplier),budget/unit_loss,
+        max(ZERO,equity*LEVERAGE_CAP-gross)/(price*multiplier),depth*dec('.05')/multiplier,
+        equity*ORDER_CAP/(price*multiplier))
+    return floor_step(max(ZERO,qty),step)
 
 
 class Runner:
@@ -866,11 +1070,12 @@ class Runner:
         self.state.save()
 
     def possible_openings(self, symbol: str | None = None) -> bool:
-        active = any(o['status'] in OPEN and o.get('position_effect') != 'close' and
-                     not binding_order(o) and (symbol is None or o['symbol'] == symbol) for o in self.orders)
-        pending = any(self.s['orders'][c]['purpose'] == 'entry' and
-                      (symbol is None or self.s['orders'][c]['body']['symbol'] == symbol) for c in self.s['pending'])
+        active = any(o['status'] not in FINAL and o.get('position_effect')!='close' and
+            not binding_order(o) and (symbol is None or o['symbol']==symbol) for o in self.orders)
+        pending = any(self.s['orders'][c]['purpose']=='entry' and
+            (symbol is None or self.s['orders'][c]['body']['symbol']==symbol) for c in self.unresolved_clients())
         return active or pending
+
 
     def covers(self, pos: dict, desired: Decimal | None = None, exclude: str | None = None) -> list[dict]:
         if time.time() - self.orders_at > 15 or time.time() - self.positions_at > 15:
@@ -885,7 +1090,10 @@ class Runner:
                     dec(self.ledger.get(symbol, {}).get('qty', '0')) == 0):
                 self.s['positions'].pop(symbol)
                 self.s['plans'].pop(symbol, None)
-                self.s['cooldown'][symbol] = time.time() + 180
+                times = [stamp(f['filled_at']) for f in self.s['fills'].values() if f['symbol']==symbol]
+                closed_at = min(time.time(),max(times)) if times else time.time()
+                self.s['cooldown'][symbol] = max(self.s['cooldown'].get(symbol,0),closed_at+COOLDOWN_SECONDS)
+                log('POST_TRADE_COOLDOWN',symbol=symbol,until=self.s['cooldown'][symbol])
         for pos in self.positions:
             symbol = pos['symbol']
             try:
@@ -950,7 +1158,7 @@ class Runner:
             fill_gate=int(self.gates['window_fills']) >= 10, round_trips=self.s['round_trips'],
             current_commit8=self.state.commit8, current_prefix_tagged=current_tagged,
             current_prefix_gate=None if accepted == 0 else current_tagged * 5 >= accepted * 4,
-            additional_current_prefix_accepts_needed=max(0, 4 * accepted - 5 * current_tagged),
+            additional_current_prefix_accepts_needed=max(0,12-current_tagged,4*accepted-5*current_tagged),
             note='final scoring may require the newly submitted prefix across historical orders')
         if any(int(self.gates[k]) for k in ('pre_window_fills', 'out_of_class_fills', 'liquidations')):
             self.s['halt'] = 'zero-tolerance race gate is nonzero'
@@ -967,17 +1175,8 @@ class Runner:
         return max(rates)
 
     def exit_costs(self) -> Decimal:
-        total = ZERO
-        for pos in self.positions:
-            meta = self.metas.get(pos['symbol'], {})
-            price = dec(pos.get('mark_price', pos['avg_cost']))
-            market = self.markets.get(pos['symbol'])
-            spread = market.spread / 2 if market and time.time() - market.observed <= 30 else dec('.0003')
-            carry = max(ZERO, sign(dec(pos['qty'])) * market.funding) if market else dec('.0001')
-            # Position marks already use the closing touch; extra spread is a buffer.
-            total += abs(dec(pos['qty'])) * price * dec(meta.get('multiplier', '1')) * (
-                self.fee_rate(pos['symbol']) + SLIPPAGE + spread + carry)
-        return total
+        return sum((self.exit_cost_for(p) for p in self.positions),ZERO)
+
 
     def daily(self):
         if not self.account:
@@ -1004,7 +1203,7 @@ class Runner:
             if order['status'] not in OPEN or order.get('position_effect') == 'close' or binding_order(order):
                 continue
             result += self.open_notional(order, max(ZERO, dec(order['qty']) - dec(order['filled_qty'])))
-        for client in self.s['pending']:
+        for client in self.unresolved_clients():
             entry = self.s['orders'][client]
             if entry['purpose'] == 'entry' and client not in seen:
                 result += self.open_notional(entry['body'], dec(entry['body']['qty']))
@@ -1019,17 +1218,35 @@ class Runner:
             raise SafetyError('cannot value outstanding opening order')
         return qty * price * dec(self.metas[symbol]['multiplier'])
 
-    def open_stop_risk(self):
-        risk = ZERO
+    def open_stop_risk(self,exclude_client=None):
+        risk,seen = ZERO,set()
         for pos in self.positions:
             stops = self.covers(pos)
             if not stops:
-                return dec(self.account['equity'])  # no new exposure without full protection
-            direction, qty = sign(dec(pos['qty'])), abs(dec(pos['qty']))
-            tight = max(stops, key=lambda o: direction * dec(o['stop_price']))
-            distance = max(ZERO, direction * (dec(pos.get('mark_price', pos['avg_cost'])) - dec(tight['stop_price'])))
-            risk += qty * distance * dec(self.metas[pos['symbol']]['multiplier'])
+                return dec(self.account['equity'])
+            direction,qty = sign(dec(pos['qty'])),abs(dec(pos['qty']))
+            tight = max(stops,key=lambda o:direction*dec(o['stop_price']))
+            mark,stop = dec(pos.get('mark_price',pos['avg_cost'])),dec(tight['stop_price'])
+            mult = dec(self.metas[pos['symbol']]['multiplier'])
+            # E_net reserves the complete exit estimate. Only incremental distance
+            # to the server stop and an extra adverse gap reserve remain to fund.
+            risk += qty*max(ZERO,dec(direction)*(mark-stop))*mult
+            risk += qty*max(mark,stop)*mult*STOP_GAP_RESERVE
+            risk += qty*abs(stop-mark)*mult*self.fee_rate(pos['symbol'])
+        for order in self.orders:
+            client = order.get('client_order_id')
+            seen.add(client)
+            if client==exclude_client or order['status'] in FINAL or order.get('position_effect')=='close' or binding_order(order):
+                continue
+            qty = max(ZERO,dec(order['qty'])-dec(order.get('filled_qty','0')))
+            if qty:
+                risk += self.opening_stress(order,qty)
+        for client in self.unresolved_clients():
+            entry = self.s['orders'][client]
+            if client!=exclude_client and client not in seen and entry['purpose']=='entry':
+                risk += self.opening_stress(entry['body'],dec(entry['body']['qty']))
         return risk
+
 
     def rate_ready(self, purpose: str):
         now = time.time()
@@ -1058,15 +1275,15 @@ class Runner:
         if not -5 <= now - stamp(self.account['as_of']) <= 20 or now - self.positions_at > 15:
             raise Deferred('stale execution risk snapshot')
         equity, qty = dec(self.account['equity']), dec(body['qty'])
-        if equity <= 0 or not isinstance(body['qty'], str) or qty <= 0:
+        if (equity <= 0 and body.get('position_effect') != 'close') or not isinstance(body['qty'], str) or qty <= 0:
             raise SafetyError('invalid equity/quantity')
         held = next((dec(p['qty']) for p in self.positions if p['symbol'] == symbol), ZERO)
         market = self.markets.get(symbol)
         pos = next((p for p in self.positions if p['symbol'] == symbol), None)
         price = max(dec(body.get('limit_price', '0')), market.ask if market else ZERO,
                     dec(pos.get('mark_price', pos['avg_cost'])) if pos else ZERO) * dec('1.005')
-        if price <= 0 or qty * price * dec(meta['multiplier']) > equity * dec('.25'):
-            raise SafetyError('single-order notional exceeds 25% equity cap')
+        if price <= 0 or (body.get('position_effect')!='close' and qty*price*dec(meta['multiplier'])>equity*ORDER_CAP):
+            raise SafetyError('opening notional exceeds 23% strategy / 25% venue cap')
         closing = body.get('position_effect') == 'close'
         if qty % dec(meta['qty_increment']) and not (closing and qty == abs(held)):
             raise SafetyError('quantity is off the venue step')
@@ -1089,11 +1306,13 @@ class Runner:
                     raise SafetyError('new stop would loosen intended protection')
         else:
             opening_time_guard(entry['utc_day'], now)
+            if now<self.s['cooldown'].get(symbol,0):
+                raise Deferred('per-symbol six-minute post-trade cooldown is active')
             if self.stopping or purpose != 'entry' or body.get('position_effect') != 'open' or body['type'] != 'limit':
                 raise Deferred('opening execution is disabled')
             if not self.coherent or held or any(o['symbol'] == symbol and o['status'] in OPEN for o in self.orders):
                 raise Deferred('entry needs a coherent flat symbol with no working orders')
-            if any(c != body['client_order_id'] for c in self.s['pending']):
+            if any(c!=body['client_order_id'] for c in self.unresolved_clients()):
                 raise Deferred('another submission is unresolved')
             self.daily()
             if self.s['halt'] or self.day['halt'] or self.risk_errors or time.time() - self.last_window > 240:
@@ -1115,15 +1334,16 @@ class Runner:
             if self.gross() - reserved + qty * price * dec(meta['multiplier']) > equity * LEVERAGE_CAP:
                 raise SafetyError('gross exposure would exceed 0.85x equity')
             plan = self.s['plans'].get(symbol, {})
-            loss = qty * (dec(plan.get('risk', '0')) + price *
-                   (2 * self.fee_rate(symbol) + 2 * SLIPPAGE + dec('.001'))) * dec(meta['multiplier'])
+            market = self.reprice(market,qty,dec(body['limit_price']))
+            self.markets[symbol] = market
+            if not market.entry_allowed or market.edge<=NET_MARGIN:
+                raise Deferred('actual-quantity estimated net expectancy fails the entry hurdle')
+            loss = qty*(dec(plan.get('risk','0'))+price*(market.cost+STOP_GAP_RESERVE))*dec(meta['multiplier'])
             if dec(plan.get('risk', '0')) <= 0 or loss > equity * MAX_TRADE_RISK * self.day['scale']:
                 raise SafetyError('entry exceeds its stop/fee/gap risk budget')
-            if self.day['floor'] is not None and loss + self.open_stop_risk() > self.net_equity - self.day['floor']:
-                raise Deferred('daily net profit cushion cannot fund this entry risk')
-            extra_fees = max(ZERO, 2 * (self.fee_rate(symbol) - TAKER_FEE))
-            if market.edge <= extra_fees + dec('.00010'):
-                raise Deferred('net estimated expectancy no longer covers observed fees')
+            if loss>self.remaining_loss_budget(exclude_client=body['client_order_id']):
+                raise Deferred('aggregate stressed stop risk exceeds the daily loss/profit-floor budget')
+
 
     def transmit(self, entry: dict, deadline: float):
         client = entry['body']['client_order_id']
@@ -1200,8 +1420,10 @@ class Runner:
         return self.transmit(entry, deadline)
 
     def recover_pending(self, deadline: float):
-        for client in list(self.s['pending']):
+        for client in self.unresolved_clients():
             entry = self.s['orders'][client]
+            if client not in self.s['pending']:
+                self.s['pending'].append(client)
             try:
                 found = self.api.get('/v1/orders', deadline=deadline, client_order_id=client, status='all', limit=200)['items']
                 if found:
@@ -1264,30 +1486,33 @@ class Runner:
                 if order.get('position_effect') != 'close':
                     if self.stopping or time.time() - stamp(order['accepted_at']) >= 8:
                         self._cancel_network(order, deadline)
-                elif order['type'] == 'stop':
-                    if not any(p['symbol'] == order['symbol'] for p in self.positions):
-                        self.safe_cancel_stop(order, deadline)
+                elif (self.coherent and not any(p['symbol']==order['symbol'] for p in self.positions) and
+                      not self.possible_openings(order['symbol'])):
+                    if order['type']=='stop':
+                        self.safe_cancel_stop(order,deadline)
+                    else:
+                        self._cancel_network(order,deadline)
+                elif (self.stopping and order['type']!='stop' and
+                      time.time()-stamp(order['accepted_at'])>=15):
+                    self._cancel_network(order,deadline)
             except (ApiError, Deferred, SafetyError, KeyError, ValueError) as exc:
                 log('CLEANUP_DEFERRED', order_id=order['id'], reason=str(exc))
 
-    def close(self, pos: dict, reason: str, deadline: float):
-        symbol, qty = pos['symbol'], abs(dec(pos['qty']))
-        if any(o['symbol'] == symbol and o['status'] in OPEN and o.get('position_effect') == 'close' and
-               o['type'] != 'stop' for o in self.orders):
+    def close(self,pos: dict,reason: str,deadline: float):
+        symbol,qty = pos['symbol'],abs(dec(pos['qty']))
+        if any(o['symbol']==symbol and o['status'] in OPEN and o.get('position_effect')=='close' and
+               o['type']!='stop' for o in self.orders):
             return
-        if any(self.s['orders'][c]['body']['symbol'] == symbol and self.s['orders'][c]['purpose'] == 'exit' for c in self.s['pending']):
+        if any(self.s['orders'][c]['body']['symbol']==symbol and self.s['orders'][c]['purpose']=='exit'
+               for c in self.unresolved_clients()):
             return
-        meta = self.metas[symbol]
-        price = max(dec(pos.get('mark_price', pos['avg_cost'])), dec(pos['avg_cost'])) * dec('1.01')
-        cap = floor_step(dec(self.account['equity']) * ORDER_CAP / (price * dec(meta['multiplier'])), dec(meta['qty_increment']))
-        qty = min(qty, cap)
-        if qty <= 0:
-            raise SafetyError('equity cannot fund a capped protective close')
+        # Full residual reduce-only coverage is independent of opening notional caps.
         self.s['positions'][symbol]['exit_reason'] = reason
         self.state.save()
-        log('EXIT_PLAN', symbol=symbol, qty=qty, reason=reason)
-        self.submit({'symbol': symbol, 'asset_class': 'crypto', 'side': 'sell' if dec(pos['qty']) > 0 else 'buy',
-                     'qty': ds(qty), 'type': 'market', 'time_in_force': 'gtc', 'position_effect': 'close'}, 'exit', deadline)
+        log('EXIT_PLAN',symbol=symbol,qty=qty,reason=reason)
+        self.submit({'symbol':symbol,'asset_class':'crypto','side':'sell' if dec(pos['qty'])>0 else 'buy',
+            'qty':ds(qty),'type':'market','time_in_force':'gtc','position_effect':'close'},'exit',deadline)
+
 
     def forced_exit(self) -> str:
         now = time.time()
@@ -1309,11 +1534,17 @@ class Runner:
             maintenance = dec(self.account.get('maintenance_requirement', '0'))
             if maintenance > 0 and dec(self.account['equity']) < maintenance * 4:
                 return reason or 'equity below four times maintenance requirement'
+            daily = self.s['daily'].get(utc_day(now), {})
+            anchor = dec(daily.get('open_equity', '0'))
+            if anchor > 0 and self.coherent and self.positions and all(self.covers(p) for p in self.positions):
+                floor = max(anchor * (ONE-DAILY_LOSS_LIMIT), self.day['floor'] or ZERO)
+                if self.open_stop_risk() > max(ZERO, self.net_equity-floor-anchor*DAILY_RISK_BUFFER):
+                    return reason or 'aggregate stressed risk exceeds remaining UTC loss budget'
         except (KeyError, ValueError, SafetyError):
             return reason or 'exposure valuation unavailable'
         return reason
 
-    def protect_one(self, pos: dict, force: str, deadline: float):
+    def protect_one(self, pos, force, deadline):
         symbol, held = pos['symbol'], dec(pos['qty'])
         meta, record = self.metas[symbol], self.s['positions'][symbol]
         validate_instrument(meta, symbol)
@@ -1321,37 +1552,55 @@ class Runner:
         market = self.markets.get(symbol)
         fresh = market is not None and -5 <= time.time() - market.book_time <= 20
         mark = (market.bid if held > 0 else market.ask) if fresh else dec(pos.get('mark_price', pos['avg_cost']))
-        entry, risk = dec(record['entry']), dec(record['risk'])
-        atr = dec(record['atr'])
+        entry, risk, atr = dec(record['entry']), dec(record['risk']), dec(record['atr'])
+        if min(entry, risk, atr, mark, qty) <= 0:
+            raise SafetyError('invalid position profit-lock context')
         if fresh:
             atr = max(atr * dec('.65'), min(atr * dec('1.5'), market.atr))
         best = max(dec(record['best']), mark) if held > 0 else min(dec(record['best']), mark)
         record['best'] = ds(best)
         gain, desired = direction * (mark - entry), dec(record['stop'])
-        tier = self.day['tier']
+        fee, tier = self.fee_rate(symbol), self.day['tier']
+        if not ZERO <= fee < ONE:
+            raise SafetyError('invalid fee rate for profit lock')
+        net_gain = gain - fee * (entry + mark)
+        net_r = net_gain / risk
+        # Division can represent an exact threshold a few Decimal ulps below it.
+        threshold_r = net_r.quantize(dec('.000000000001'))
+        prior_level = int(record.get('profit_lock_level', 0))
+        level = max(prior_level, 2 if threshold_r >= TRAILING_R else 1 if threshold_r >= BREAKEVEN_R else 0)
+        record.update(net_profit_r=ds(net_r), profit_lock_level=level)
 
         def tighten(candidate):
             nonlocal desired
             desired = max(desired, candidate) if held > 0 else min(desired, candidate)
 
-        # Reconcile changed average cost without moving an existing trigger away.
-        equity_risk_distance = max(ZERO, dec(self.account['equity']) * MAX_TRADE_RISK /
-                                   (qty * dec(meta['multiplier'])) - mark * dec('.0025'))
-        tighten(entry - direction * min(risk, equity_risk_distance))
+        risk_distance = max(ZERO, dec(self.account['equity']) * MAX_TRADE_RISK /
+                            (qty * dec(meta['multiplier'])) - mark * dec('.0025'))
+        tighten(entry - direction * min(risk, risk_distance))
         if fresh and (gain >= risk or tier):
-            trail = (dec('1.5'), dec('1.10'), dec('.85'), dec('.65'))[tier]
+            trail = self.day.get('trail_atr',dec('1.5'))
             tighten(best - direction * trail * atr)
+        if level:
+            # Solve the long/short fee equation: stop proceeds minus both fees
+            # lock 12bp of entry notional if executed at the trigger price.
+            breakeven = entry * (ONE + direction * (fee + BREAKEVEN_BUFFER)) / (ONE - direction * fee)
+            tighten(breakeven)
+        if level >= 2:
+            tighten(best - direction * PROFIT_TRAIL_ATR * atr)
         if gain >= risk * dec('.9'):
-            # Cover actual observed fees and execution reserves at breakeven.
-            tighten(entry * (ONE + direction * (2 * self.fee_rate(symbol) + 2 * SLIPPAGE)))
+            tighten(entry * (ONE + direction * (2 * fee + 2 * SLIPPAGE)))
         if self.day['floor'] is not None:
             gross = max(self.gross(), ONE)
             weight = qty * mark * dec(meta['multiplier']) / gross
             available = max(ZERO, self.net_equity - self.day['floor']) * dec('.80')
-            distance = available * weight / (qty * dec(meta['multiplier']))
-            tighten(mark - direction * distance)
+            tighten(mark - direction * available * weight / (qty * dec(meta['multiplier'])))
         stop = rounded_price(desired, dec(meta['price_increment']), up=held > 0)
         record['stop'] = ds(stop)
+        if level > prior_level:
+            log('PROFIT_LOCK_ARMED', symbol=symbol, net_profit_r=net_r, level=level,
+                     desired_stop=stop, fee_rate=fee, net_buffer_bps=12,
+                     action='confirm replacement before cancelling existing protection')
         stops = self.covers(pos)
         age = time.time() - record['opened']
         reason = force or record.get('exit_reason', '')
@@ -1374,41 +1623,70 @@ class Runner:
             return
         old = max(stops, key=lambda o: direction * dec(o['stop_price'])) if stops else None
         improvement = direction * (stop - dec(old['stop_price'])) if old else risk
-        needs = old is None or improvement > 0 and (tier > record.get('stop_tier', 0) or
-                   improvement >= atr * dec('.30') and time.time() - record['last_stop_update'] >= 180)
+        transition = level > int(record.get('server_profit_lock_level', 0))
+        timed_update = (improvement >= atr * (dec('.10') if level else dec('.30')) and
+                        time.time() - record['last_stop_update'] >= (61 if level else 180))
+        needs = old is None or improvement > 0 and (transition or tier > record.get('stop_tier', 0) or timed_update)
         if needs:
             if old:
-                self.rate_ready('trail')
+                # A newly reached lock uses available protective capacity; optional
+                # repeat trails still wait for a fresh rate-limit budget.
+                self.rate_ready('stop' if transition or tier>record.get('stop_tier',0) else 'trail')
             before_ids = [o['id'] for o in self.orders if o['symbol'] == symbol and o['type'] == 'stop' and
                           o['status'] in OPEN and self.state.managed(o.get('client_order_id', ''))]
-            replacement = self.submit({'symbol': symbol, 'asset_class': 'crypto', 'side': 'sell' if held > 0 else 'buy',
-                'qty': ds(qty), 'type': 'stop', 'stop_price': ds(stop), 'time_in_force': 'gtc',
-                'position_effect': 'close'}, 'stop', deadline)
-            # Even a filled/canceled replacement needs a complete new fill/position read.
-            # A positive filled_qty is NEVER evidence of coverage for a residual holding.
+            replacement = self.submit({'symbol': symbol, 'asset_class': 'crypto',
+                'side': 'sell' if held > 0 else 'buy', 'qty': ds(qty), 'type': 'stop',
+                'stop_price': ds(stop), 'time_in_force': 'gtc', 'position_effect': 'close'}, 'stop', deadline)
+            # Acknowledgement and partial fill do not prove residual coverage.
             self.snapshot(deadline)
             self.reconcile_positions()
             live = next((p for p in self.positions if p['symbol'] == symbol), None)
-            accepted_cover = (replacement and live and any(o['id'] == replacement['id']
-                               for o in self.covers(live, desired=stop)))
-            proven_flat = self.coherent and live is None and not self.possible_openings(symbol)
-            if accepted_cover or proven_flat:
+            covered = (replacement and live and any(o['id'] == replacement['id']
+                       for o in self.covers(live, desired=stop)))
+            flat = self.coherent and live is None and not self.possible_openings(symbol)
+            if covered or flat:
                 record['last_stop_update'], record['stop_tier'] = time.time(), tier
+                if covered:
+                    record['server_profit_lock_level'] = level
+                    log('PROFIT_STOP_ACTIVE' if level else 'SERVER_STOP_ACTIVE',
+                             symbol=symbol, stop=stop, level=level, residual_qty=live['qty'])
                 for order_id in before_ids:
-                    old_order = next((o for o in self.orders if o['id'] == order_id), None)
-                    if old_order and (not replacement or old_order['id'] != replacement['id']):
-                        self.safe_cancel_stop(old_order, deadline)
+                    previous = next((o for o in self.orders if o['id'] == order_id), None)
+                    if previous and (not replacement or previous['id'] != replacement['id']):
+                        self.safe_cancel_stop(previous, deadline)
             elif replacement:
                 log('STOP_REPLACEMENT_NOT_PROVEN', symbol=symbol, status=replacement['status'],
-                    filled_qty=replacement['filled_qty'], action='preserve old stops and reconcile again')
+                         filled_qty=replacement['filled_qty'], action='preserve old stops and reconcile again')
         elif old:
+            if self.covers(pos, desired=stop):
+                record['server_profit_lock_level'] = max(level, int(record.get('server_profit_lock_level', 0)))
+                record['stop_tier'] = max(tier, int(record.get('stop_tier', 0)))
             for extra in list(stops):
                 if extra['id'] != old['id']:
                     self.safe_cancel_stop(extra, deadline)
 
+
     def protect_positions(self, force='', deadline=None):
         deadline = deadline if deadline is not None else time.monotonic() + 20
-        positions = sorted(self.positions, key=lambda p: bool(self.covers(p)))
+        def priority(pos):
+            record = self.s['positions'].get(pos['symbol'],{})
+            if not self.covers(pos):
+                return 0
+            if force or record.get('exit_reason'):
+                return 1
+            mark = dec(pos.get('mark_price',pos['avg_cost']))
+            entry,risk = dec(record.get('entry',pos['avg_cost'])),dec(record.get('risk','1'))
+            net_r = (sign(dec(pos['qty']))*(mark-entry)-self.fee_rate(pos['symbol'])*(entry+mark))/risk
+            expected = 2 if net_r>=TRAILING_R else 1 if net_r>=BREAKEVEN_R else 0
+            if expected>record.get('server_profit_lock_level',0) or self.day['tier']>record.get('stop_tier',0):
+                return 2
+            return 3
+        def isolated_priority(pos):
+            try:
+                return priority(pos)
+            except (SafetyError,KeyError,ValueError,TypeError,ArithmeticError):
+                return 0
+        positions = sorted(self.positions,key=isolated_priority)
         for pos in positions:
             try:
                 self.protect_one(pos, force, deadline)
@@ -1428,24 +1706,41 @@ class Runner:
         self.protect_positions(force or self.forced_exit(), deadline)
 
     def load_markets(self):
-        self.markets = {}
+        self.execution_context()
         for coin in COINS:
+            self.risk_pass(time.monotonic()+20)
+            if self.protection_pending():
+                return
+            if isinstance(self.feed,MarketData) and coin not in self.feed.bootstrapped:
+                try:
+                    self.feed.bootstrap_symbol(coin,time.monotonic()+12)
+                except (ApiError,Deferred,SafetyError,KeyError,ValueError,TypeError,ArithmeticError) as exc:
+                    log('HISTORY_BOOTSTRAP_DEFERRED',coin=coin,reason=str(exc))
+                finally:
+                    self.risk_pass(time.monotonic()+20)
+        for coin in COINS:
+            self.risk_pass(time.monotonic()+20)
+            if self.protection_pending():
+                return
             try:
-                market = self.feed.snapshot(coin, time.monotonic() + 12)
+                market = self.feed.snapshot(coin,time.monotonic()+12)
                 self.markets[market.symbol] = market
-                log('SIGNAL', symbol=market.symbol, raw_trend=market.raw_trend_direction,
-                    entry_allowed=market.entry_allowed, entry_direction=market.entry_direction,
-                    edge_net_lower_estimate=market.edge, cost=market.cost, samples=market.samples,
-                    funding_hourly=market.funding, reason=market.reason)
-            except (ApiError, Deferred, SafetyError, KeyError, ValueError, TypeError, ArithmeticError) as exc:
-                log('MARKET_DATA_UNAVAILABLE', coin=coin, reason=str(exc))
-            # Historical data can be slow; never spend three cold fetches without risk work.
-            self.risk_pass(time.monotonic() + 20)
+                diagnostic = self.feed.diagnostics.get(market.symbol,{}) if isinstance(self.feed,MarketData) else {}
+                log('SIGNAL',symbol=market.symbol,raw_trend=market.raw_trend_direction,
+                    entry_allowed=market.entry_allowed,entry_direction=market.entry_direction,
+                    edge_net_lower_estimate=market.edge,cost=market.cost,samples=market.samples,
+                    funding_hourly=market.funding,reason=market.reason,**diagnostic)
+            except (ApiError,Deferred,SafetyError,KeyError,ValueError,TypeError,ArithmeticError) as exc:
+                log('MARKET_DATA_UNAVAILABLE',coin=coin,reason=str(exc))
+            finally:
+                self.risk_pass(time.monotonic()+20)
+
 
     def enter(self, deadline: float):
+        self.execution_context()
         now = time.time()
         if (self.stopping or not self.coherent or self.s['halt'] or self.day['halt'] or
-                self.s['pending'] or self.risk_errors or self.possible_openings() or len(self.positions) >= 3):
+                self.unresolved_clients() or self.risk_errors or self.possible_openings() or len(self.positions) >= 3):
             return
         try:
             opening_time_guard(utc_day(now), now)
@@ -1475,11 +1770,21 @@ class Runner:
             if distance / reference > dec('.02'):
                 continue
             fraction = dec('.18') + min(dec('.05'), max(ZERO, market.edge) * 10)
-            risk_budget = None
-            if self.day['floor'] is not None:
-                risk_budget = max(ZERO, self.net_equity - self.day['floor'] - self.open_stop_risk()) * dec('.5')
-            qty = entry_qty(meta, equity, self.gross(), reference, distance, market.depth_qty,
-                            fraction, self.day['scale'], risk_budget)
+            risk_budget = self.remaining_loss_budget()
+            qty = entry_qty(meta,equity,self.gross(),reference,distance,market.depth_qty,
+                fraction,self.day['scale'],risk_budget,market.cost)
+            for _ in range(3):
+                if qty<dec(meta['min_qty']):
+                    break
+                market = self.reprice(market,qty,limit)
+                reduced = entry_qty(meta,equity,self.gross(),reference,distance,market.depth_qty,
+                    fraction,self.day['scale'],risk_budget,market.cost)
+                if reduced>=qty:
+                    break
+                qty = reduced
+            self.markets[symbol] = market
+            if not market.entry_allowed or market.edge<=NET_MARGIN:
+                continue
             if qty < dec(meta['min_qty']):
                 continue
             self.s['plans'][symbol] = {'atr': ds(market.atr), 'risk': ds(distance), 'created': time.time()}
@@ -1507,7 +1812,7 @@ class Runner:
             daily_return=self.day['return'], daily_tier=self.day['tier'], floor=self.day['floor'],
             gross_notional=gross, gross_leverage=None if gross is None or equity <= 0 else gross / equity,
             coherent=self.coherent, round_trips=self.s['round_trips'], fill_count=len(self.s['fills']),
-            target_round_trips=15, pending=self.s['pending'], halted=self.s['halt'] or self.day['halt'],
+            target_round_trips='14-18', pending=self.s['pending'], halted=self.s['halt'] or self.day['halt'],
             next_client_order_id=self.state.prefix + str(self.s['last_n'] + 1))
         self.last_status = time.time()
 
@@ -1529,38 +1834,132 @@ class Runner:
         self.protect_positions(self.forced_exit(), time.monotonic() + 20)
         if time.time() - self.last_meta > 1800:
             self.instruments(time.monotonic() + 12)
-        if not self.forced_exit() and not any(not self.covers(p) for p in self.positions):
+        if not self.protection_pending():
             self.load_markets()
             self.enter(time.monotonic() + 20)
         self.status()
         return self.acted
 
-    def shutdown(self, seconds=60.0) -> bool:
+    def shutdown(self,seconds=60.0) -> bool:
         self.stopping = True
-        deadline, flat_reads = time.monotonic() + seconds, 0
-        log('SHUTDOWN', action='resolve opening submissions, cancel entries, flatten reduce-only', deadline_seconds=seconds)
-        while time.monotonic() < deadline:
+        started,flat_reads = time.monotonic(),0
+        report_at = started+max(1.0,seconds)
+        log('SHUTDOWN',action='foreground supervision until flat and all nonbinding orders/submissions resolved',
+            progress_interval_seconds=seconds)
+        while True:
             try:
-                self.risk_pass(deadline, 'foreground runner stopping')
-                self.recover_pending(deadline)
-                self.cleanup_orders(deadline)
-                self.snapshot(deadline)
-                done = self.coherent and not self.positions and not self.possible_openings() and not self.s['pending']
-                flat_reads = flat_reads + 1 if done else 0
-                if flat_reads >= 2:
-                    log('STOPPED_FLAT', pending=[], last_n=self.s['last_n'], verified_flat_reads=flat_reads)
+                # Bounded HTTP phases, unbounded foreground supervision. Never
+                # return success simply because the old 60-second budget expired.
+                self.risk_errors = []
+                self.risk_pass(time.monotonic()+25,'foreground runner stopping')
+                self.recover_pending(time.monotonic()+10)
+                self.cleanup_orders(time.monotonic()+15)
+                self.snapshot(time.monotonic()+20)
+                flat_reads = flat_reads+1 if self.flat_and_resolved() else 0
+                if flat_reads>=2:
+                    log('STOPPED_FLAT',last_n=self.s['last_n'],verified_flat_reads=flat_reads,
+                        pending=[],working_orders=0,uncertain_journal_entries=0)
                     return True
-                time.sleep(min(.5, remaining(deadline)))
+                if time.monotonic()>=report_at:
+                    log('SHUTDOWN_STILL_SUPERVISING',elapsed_seconds=round(time.monotonic()-started),
+                        positions=[{'symbol':p['symbol'],'qty':p['qty']} for p in self.positions],
+                        unresolved=self.unresolved_clients(),
+                        working_orders=[o['id'] for o in self.orders if o['status'] not in FINAL and not binding_order(o)],
+                        action='keep this terminal open; reconcile unresolved venue state')
+                    report_at = time.monotonic()+max(1.0,seconds)
+                time.sleep(.5)
             except KeyboardInterrupt:
-                break
-            except (ApiError, Deferred, SafetyError, KeyError, ValueError, TypeError, ArithmeticError) as exc:
-                log('SHUTDOWN_RETRY', reason=str(exc), pending=self.s['pending'])
-                if time.monotonic() < deadline:
-                    time.sleep(min(.5, max(0, deadline - time.monotonic())))
-        log('SHUTDOWN_INCOMPLETE', pending=self.s['pending'], positions=[
-            {'symbol': p['symbol'], 'qty': p['qty']} for p in self.positions],
-            action='manual account check required; existing GTC stops preserved; exit status 2')
+                flat_reads = 0
+                log('SHUTDOWN_SUPERVISION_CONTINUES',action='flatness unresolved; keep terminal open')
+            except (ApiError,Deferred,SafetyError,KeyError,ValueError,TypeError,ArithmeticError) as exc:
+                flat_reads = 0
+                log('SHUTDOWN_RETRY',reason=str(exc),unresolved=self.unresolved_clients())
+                time.sleep(.5)
+
+
+    def execution_context(self):
+        if isinstance(self.feed,MarketData) and self.account:
+            self.feed.configure_execution(dec(self.account['equity']),
+                {s:self.fee_rate(s) for s in SYMBOLS},{s:dec(m['multiplier']) for s,m in self.metas.items()})
+
+
+    def exit_cost_for(self,pos) -> Decimal:
+        symbol,qty = pos['symbol'],abs(dec(pos['qty']))
+        direction = sign(dec(pos['qty']))
+        mark = dec(pos.get('mark_price',pos['avg_cost']))
+        mult = dec(self.metas.get(symbol,{}).get('multiplier','1'))
+        fee = self.fee_rate(symbol)
+        market = self.markets.get(symbol)
+        impact,carry = dec('.001'),dec('.0002')
+        if isinstance(self.feed,MarketData) and market and time.time()-market.book_time<=20:
+            try:
+                book = self.feed.books[symbol.split('-')[0]]
+                if abs(int(book['time'])/1000-market.book_time)>.001:
+                    raise SafetyError('exit book mismatch')
+                bids,asks = book['levels']
+                execution = vwap(bids if direction>0 else asks,qty*mult,direction<0)
+                # Equity already contains paid entry fees and may use the closing
+                # touch. Charge only adverse distance from that mark, once.
+                impact = max(ZERO,dec(direction)*(mark-execution)/mark)
+                carry = max(ZERO,dec(direction)*market.funding*2)
+            except (SafetyError,KeyError,ValueError,ArithmeticError):
+                pass
+        return qty*mark*mult*(fee+EXIT_EXECUTION_RESERVE+impact+carry)
+
+
+    def flat_and_resolved(self) -> bool:
+        fresh = time.time()-min(self.orders_at,self.positions_at,self.snapshot_at)<=15
+        working = any(o['status'] not in FINAL and not binding_order(o) for o in self.orders)
+        ledger_live = any(dec(p['qty']) for p in self.ledger.values())
+        return bool(self.coherent and fresh and not self.positions and not ledger_live and
+            not self.possible_openings() and not working and not self.unresolved_clients())
+
+
+    def opening_stress(self,body,qty):
+        symbol = body['symbol']
+        meta,market = self.metas[symbol],self.markets.get(symbol)
+        notional = self.open_notional(body,qty)
+        price = notional/(qty*dec(meta['multiplier']))
+        plan = self.s['plans'].get(symbol,{})
+        distance = dec(plan.get('risk',ds(price*dec('.02'))))
+        cost = market.cost if market else 2*self.fee_rate(symbol)+dec('.003')
+        return qty*(distance+price*(cost+STOP_GAP_RESERVE))*dec(meta['multiplier'])
+
+
+    def protection_pending(self):
+        if self.risk_errors or self.forced_exit() or self.unresolved_clients() or self.possible_openings():
+            return True
+        for pos in self.positions:
+            record = self.s['positions'].get(pos['symbol'],{})
+            if (not self.covers(pos) or record.get('profit_lock_level',0)>record.get('server_profit_lock_level',0) or
+                    self.day['tier']>record.get('stop_tier',0)):
+                return True
         return False
+
+
+    def remaining_loss_budget(self,exclude_client=None):
+        daily = self.s['daily'].get(utc_day(time.time()),{})
+        anchor = dec(daily.get('open_equity','0'))
+        if anchor<=0:
+            return ZERO
+        floor = max(anchor*(ONE-DAILY_LOSS_LIMIT),self.day['floor'] or ZERO)
+        return max(ZERO,self.net_equity-floor-anchor*DAILY_RISK_BUFFER-self.open_stop_risk(exclude_client))
+
+
+    def reprice(self,market,qty,limit=None):
+        if isinstance(self.feed,MarketData):
+            return self.feed.assess(market,qty,self.fee_rate(market.symbol),limit)
+        # Adaptor feeds replace the cost component; observed fee increments already
+        # included in a net estimate must never be subtracted twice.
+        cost = max(market.cost,2*self.fee_rate(market.symbol)+market.spread+
+            ENTRY_EXECUTION_RESERVE+EXIT_EXECUTION_RESERVE+max(ZERO,market.entry_direction*market.funding*2))
+        return replace(market,cost=cost,edge=market.edge-(cost-market.cost))
+
+
+    def unresolved_clients(self):
+        return sorted(set(self.s['pending']) | {c for c,e in self.s['orders'].items()
+            if e.get('uncertain') or e.get('status') in ('reserved','submitting','uncertain')})
+
 
 
 def check(runner: Runner, skip_market_data=False):
@@ -1570,6 +1969,7 @@ def check(runner: Runner, skip_market_data=False):
     runner.window(time.monotonic() + 10)
     runner.daily()
     if not skip_market_data:
+        runner.execution_context()
         for coin in COINS:
             try:
                 market = runner.feed.snapshot(coin, time.monotonic() + 15)

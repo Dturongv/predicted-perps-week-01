@@ -66,28 +66,59 @@ python -B .\run_live.py
 
 The first command performs a finite read-only trading API preflight. The second
 runs in your terminal. Ctrl+C requests cancellation of opening orders and
-reduce-only flattening with a 60-second deadline. Exit status 2 means shutdown
-could not prove flatness and resolve all submissions; inspect the account. An
-ambiguous POST remains unresolved until the venue identifies its outcome.
+reduce-only flattening. Shutdown stays in that terminal beyond 60 seconds until
+two fresh coherent reads prove zero positions, zero possible openings, zero
+nonbinding working orders (including orphan closes), and zero uncertain journal
+entries. Each HTTP operation has a bounded deadline. Keep the terminal open
+while supervision is unresolved; an ambiguous POST needs a venue-confirmed
+outcome. The superseded ignored launcher is archived as text and is not used.
 
 Each cycle reconciles fills and positions and checks server stops before
 historical data or entry selection. BTC, ETH and SOL USD perpetuals are the
 only allowed instruments. Entries target 18%-23% of equity before risk and
 liquidity reductions; gross exposure, including pending openings, is capped
-at 0.85x equity. Intended loss including stop distance and execution reserves
-is at most 0.5% equity per entry. All orders have a strict 25% notional cap.
+at 0.85x equity. Intended loss including stop distance, costs and gap reserves
+is at most 0.40% equity per entry before daily scaling. Openings are capped at
+23% equity, below the 25% venue cap. Reduce-only stops and exits cover the full
+residual position independently of opening caps. All positions and unresolved
+openings share a stressed-loss budget below the 0.75% daily loss halt, with a
+0.025% anchor-equity reserve; a budget breach forces reductions.
 
-The signal combines closed 5m/15m/1h momentum, book conditions and funding.
-Fixed-rule historical outcomes estimate net expectancy after 9 bps baseline
-round-trip taker fees, spread, slippage and funding. Observed higher taker fees
-raise the hurdle. Estimated positive expectancy is required; a fill quota
-never weakens the signal or forces trades. Historical estimates are uncertain
-and cannot establish future alpha or a particular leaderboard rank.
+All three symbols bootstrap closed 5m/15m/1h candles through identical validated
+parsers. Entries require an observed mild pullback touching the fast average
+and a subsequent reclaim in an aligned higher-timeframe trend. Continuation
+spikes have no entry fallback. Nonoverlapping closed-bar replay uses the same
+setup rule and conservative stop-first ambiguity handling. An unclipped
+shrinkage estimate includes a clearly identified heuristic cold-start prior.
+Any observed negative net mean vetoes entry; mature history also needs a
+positive lower bound, with no strong-trend exemption.
 
-Daily protection uses equity less estimated exit costs. At +0.25%, +0.75%
-and +1.50% net daily return, entry sizing falls to 65%, 45% and 30%, trailing
-stops tighten, and a rising profit floor constrains remaining risk. A floor
-breach pauses entries for that version of the UTC day's opening-equity anchor.
+The cost model walks both sides of quoted depth at the actual rounded order
+quantity and checks every consumed entry level against its limit. It charges
+entry/exit taker fees (at least 9 bps round trip), quoted spread, depth impact,
+two adverse funding boundaries, and separate 1 bp entry / 1.5 bp exit execution
+reserves. Higher observed fees replace the fee component once. Net equity
+deducts only future exit costs from account equity, which already includes paid
+entry fees. Six-minute per-symbol cooldowns use the final reconciled fill.
+Activity targets of 14-18 round trips never bypass expectancy or risk guards;
+these estimates cannot establish future alpha or leaderboard rank.
+
+Daily protection uses equity less estimated exit costs. One shared tier table
+controls entry sizing, minimum floor, peak giveback and ATR trail distance:
+
+| Peak net UTC return | Minimum floor | Maximum peak giveback | Entry scale | ATR trail |
+| --- | --- | --- | --- | --- |
+| +0.03% | +0.01% | 0.015% | 65% | 1.10 |
+| +0.10% | +0.05% | 0.040% | 45% | 0.85 |
+| +0.25% | +0.15% | 0.080% | 30% | 0.65 |
+| +0.75% | +0.55% | 0.150% | 15% | 0.50 |
+
+Floors never decrease after being earned, including across tier changes.
+At +0.55R net unrealized profit after round-trip fees, the server stop locks
+breakeven plus a 12 bp net buffer; at +1R it also trails at 0.65 ATR. A newly
+armed lock uses protective execution capacity ahead of optional history reads.
+The old stop stays until a complete active replacement or proven flat state
+is confirmed. A floor breach pauses entries for that UTC opening-equity anchor.
 Authoritative anchor revisions clear obsolete anchor-dependent latches. Stops
 cannot guarantee a green split through gaps, costs or service outages.
 

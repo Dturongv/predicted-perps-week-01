@@ -120,7 +120,7 @@ class FailureTests(unittest.TestCase):
         self.bot.account = {'agent_id': r.AGENT_ID, 'currency': 'USD', 'equity': '100000',
             'as_of': '2026-12-31T15:00:00Z', 'seq': 2}
         self.bot.coherent = True
-        self.bot.orders_at = self.bot.positions_at = NOW
+        self.bot.orders_at = self.bot.positions_at = self.bot.snapshot_at = NOW
         self.bot.last_window = NOW
         self.bot.markets = {SYM: market()}
         r.apply_anchor(self.state.data, r.utc_day(NOW), D('100000'), 'fixture')
@@ -310,11 +310,17 @@ class FailureTests(unittest.TestCase):
         self.bot.risk_pass = Mock()
         self.bot.recover_pending = Mock()
         self.bot.cleanup_orders = Mock()
-        self.bot.snapshot = Mock()
-        ticks = iter([0, 0, 0, .5, .5, 1.1])
-        with patch.object(r.time, 'monotonic', side_effect=lambda: next(ticks, 2)), patch.object(r.time, 'sleep'):
-            self.assertFalse(self.bot.shutdown(seconds=1))
-        self.assertTrue(self.bot.possible_openings())
+        reads = []
+        def snapshot(_):
+            reads.append(self.bot.flat_and_resolved())
+            if len(reads) == 4:
+                entry.update(uncertain=False, status='cancelled')
+                self.state.data['pending'].clear()
+        self.bot.snapshot = Mock(side_effect=snapshot)
+        with patch.object(r.time, 'sleep'), patch.object(r.time, 'monotonic', side_effect=range(0, 10000, 20)):
+            self.assertTrue(self.bot.shutdown(seconds=60))
+        self.assertEqual(reads[:4], [False]*4)
+        self.assertEqual(self.bot.snapshot.call_count, 5)
 
     def test_shutdown_retries_deferred_instead_of_early_return(self):
         self.bot.risk_pass = Mock(side_effect=[r.Deferred('rate budget'), None, None])
@@ -329,7 +335,7 @@ class FailureTests(unittest.TestCase):
         self.bot.s['daily'] = {}
         r.apply_anchor(self.bot.s, '2026-12-31', D('90000'), 'first')
         first = r.update_day(self.bot.s, D('100000'), '2026-12-31')
-        self.assertEqual(first['tier'], 3)
+        self.assertEqual(first['tier'], 4)
         self.assertTrue(r.apply_anchor(self.bot.s, '2026-12-31', D('100000'), 'revision'))
         revised = r.update_day(self.bot.s, D('100000'), '2026-12-31')
         self.assertEqual(revised['tier'], 0)
@@ -338,11 +344,11 @@ class FailureTests(unittest.TestCase):
         self.assertEqual(r.update_day(self.bot.s, D('100000'), '2027-01-01')['return'], None)
 
     def test_daily_tiers_use_net_equity_and_monotonic_floors(self):
-        self.assertEqual(r.update_day(self.bot.s, D('100249'), r.utc_day(NOW))['tier'], 0)
-        self.assertEqual(r.update_day(self.bot.s, D('100250'), r.utc_day(NOW))['tier'], 1)
-        mid = r.update_day(self.bot.s, D('100750'), r.utc_day(NOW))
-        high = r.update_day(self.bot.s, D('101500'), r.utc_day(NOW))
-        self.assertEqual(high['scale'], D('.30'))
+        self.assertEqual(r.update_day(self.bot.s, D('100029'), r.utc_day(NOW))['tier'], 0)
+        self.assertEqual(r.update_day(self.bot.s, D('100030'), r.utc_day(NOW))['tier'], 1)
+        mid = r.update_day(self.bot.s, D('100250'), r.utc_day(NOW))
+        high = r.update_day(self.bot.s, D('100750'), r.utc_day(NOW))
+        self.assertEqual(high['scale'], D('.15'))
         self.assertGreater(high['floor'], mid['floor'])
         self.assertTrue(r.update_day(self.bot.s, high['floor'], r.utc_day(NOW))['halt'])
 
