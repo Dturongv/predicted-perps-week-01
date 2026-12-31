@@ -1,0 +1,12 @@
+.env
+.env.*
+.kit/
+.local/
+kit.tar.gz
+skill.md
+predicted-skill.md
+requirements.json
+__pycache__/
+*.py[cod]
+output/
+transcripts*.tar.gz
