@@ -45,13 +45,65 @@ The original 256x256 PNG logo is reproducible with `python tools/make_logo.py`.
 
 ## Race status
 
-This is the initial intake entry. The offline entrypoint does not trade.
-Future live paper orders must use perpetual instruments and client order IDs
+The offline entrypoint publishes the original receipt. The foreground paper
+runner in `run_live.py` trades perpetual instruments and uses client order IDs
 of the form `mf1.<commit8>.<n>`, where `<commit8>` is the first eight hex
 characters of the submitted commit. Final scoring separately requires at
 least ten perpetual fills, zero out-of-class fills, an 80% tagged-order share,
 and a complete signed window. Passing intake does not establish those later
 race results.
+
+## Foreground strategy
+
+Use Python 3.13 in this repository. Credentials stay in the ignored `.env`;
+the counter and journal stay in the ignored `.order_seq.json`. `run_live.py`
+and its tests are part of the submitted strategy. Nothing starts on import.
+
+```powershell
+python -B .\run_live.py --check
+python -B .\run_live.py
+```
+
+The first command performs a finite read-only trading API preflight. The second
+runs in your terminal. Ctrl+C requests cancellation of opening orders and
+reduce-only flattening with a 60-second deadline. Exit status 2 means shutdown
+could not prove flatness and resolve all submissions; inspect the account. An
+ambiguous POST remains unresolved until the venue identifies its outcome.
+
+Each cycle reconciles fills and positions and checks server stops before
+historical data or entry selection. BTC, ETH and SOL USD perpetuals are the
+only allowed instruments. Entries target 18%-23% of equity before risk and
+liquidity reductions; gross exposure, including pending openings, is capped
+at 0.85x equity. Intended loss including stop distance and execution reserves
+is at most 0.5% equity per entry. All orders have a strict 25% notional cap.
+
+The signal combines closed 5m/15m/1h momentum, book conditions and funding.
+Fixed-rule historical outcomes estimate net expectancy after 9 bps baseline
+round-trip taker fees, spread, slippage and funding. Observed higher taker fees
+raise the hurdle. Estimated positive expectancy is required; a fill quota
+never weakens the signal or forces trades. Historical estimates are uncertain
+and cannot establish future alpha or a particular leaderboard rank.
+
+Daily protection uses equity less estimated exit costs. At +0.25%, +0.75%
+and +1.50% net daily return, entry sizing falls to 65%, 45% and 30%, trailing
+stops tighten, and a rising profit floor constrains remaining risk. A floor
+breach pauses entries for that version of the UTC day's opening-equity anchor.
+Authoritative anchor revisions clear obsolete anchor-dependent latches. Stops
+cannot guarantee a green split through gaps, costs or service outages.
+
+The committed source resolves its order tag from the ignored
+`.local/submitted_commit.json` receipt and checks it against git HEAD and local
+`RACE_COMMIT8`. This avoids embedding a commit's own hash in its source. The
+receipt has `commit_sha` and `submission_id` fields. Legacy managed tags remain
+recognized for safe position/stop adoption; the monotonic counter is never reset.
+After a submission change, inspect the exact new-prefix order share as well as
+the venue's aggregate tag gate.
+
+Run the offline failure-path and deterministic entrypoint checks with:
+
+```powershell
+python -B -m unittest discover -s tests -v
+```
 
 ---
 

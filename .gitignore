@@ -10,3 +10,7 @@ __pycache__/
 *.py[cod]
 output/
 transcripts*.tar.gz
+.order_seq.json
+.order_seq.json.*
+*.log
+logs/
